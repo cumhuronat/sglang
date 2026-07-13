@@ -179,6 +179,11 @@ if _is_cuda:
 
 use_triton_w8a8_fp8_kernel = get_bool_env_var("USE_TRITON_W8A8_FP8_KERNEL")
 
+# SM120's CUTLASS fp8 path has a single 128x128x128 tile config, so small-M
+# (decode) GEMMs run mostly-padding CTAs, while the M-bucketed triton_scaled_mm
+# stays near roofline there. CUTLASS is faster again from M~128 up (prefill).
+TRITON_FP8_SMALL_M_THRESHOLD = 64
+
 # Input scaling factors are no longer optional in _scaled_mm starting
 # from pytorch 2.5. Allocating a dummy tensor to pass as input_scale
 TORCH_DEVICE_IDENTITY = None
@@ -1816,7 +1821,15 @@ def apply_fp8_linear(
 
     if cutlass_fp8_supported and weight_scale.numel() == weight.shape[1]:
         cutlass_compatible_b = weight.shape[0] % 16 == 0 and weight.shape[1] % 16 == 0
-        if not cutlass_compatible_b or use_triton_w8a8_fp8_kernel:
+        prefer_triton_small_m = (
+            is_sm120_supported()
+            and qinput.shape[0] <= TRITON_FP8_SMALL_M_THRESHOLD
+        )
+        if (
+            not cutlass_compatible_b
+            or use_triton_w8a8_fp8_kernel
+            or prefer_triton_small_m
+        ):
             # Massage the input to be 2D
             qinput = qinput.view(-1, qinput.shape[-1])
             output = triton_scaled_mm(
