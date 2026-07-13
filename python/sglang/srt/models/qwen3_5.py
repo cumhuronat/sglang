@@ -518,7 +518,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
         if (
-            self.num_v_heads // self.num_k_heads in [1, 2, 4]
+            # The fused kernel derives V_PER_GROUP = NUM_HEADS_V // NUM_HEADS_QK
+            # as a constexpr, so any exact ratio works; 3 is Qwen3.6-27B (48/16).
+            self.num_v_heads % self.num_k_heads == 0
+            and self.num_v_heads // self.num_k_heads in [1, 2, 3, 4]
             and not _is_cpu
             and not _is_npu
         ):
