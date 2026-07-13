@@ -985,6 +985,11 @@ class Envs:
     # Symmetric Memory
     SGLANG_SYMM_MEM_PREALLOC_GB_SIZE = EnvInt(-1)
     SGLANG_DEBUG_SYMM_MEM = EnvBool(False)
+    # Kill-switch for the multimem (symmetric-memory) all-gather used by the
+    # TP logits gatherer. torch symm_mem.rendezvous() dies with SIGFPE on
+    # platforms without CUDA VMM/multicast support (observed: WSL2, SM120,
+    # torch 2.11 cu130) before the Python-level fallback can catch anything.
+    SGLANG_DISABLE_MULTIMEM_AG = EnvBool(False)
 
     # Aiter
     SGLANG_USE_AITER_FP8_PER_TOKEN = EnvBool(False)

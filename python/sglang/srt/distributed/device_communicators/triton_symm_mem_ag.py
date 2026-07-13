@@ -515,6 +515,13 @@ class MultimemAllGatherer:
         return tensor_model_parallel_all_gather(x, dim=-1)
 
     def _build(self, x: torch.Tensor):
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_DISABLE_MULTIMEM_AG.get():
+            logger.warning(
+                "multimem all-gather disabled via SGLANG_DISABLE_MULTIMEM_AG"
+            )
+            return None
         if x.dim() != 2 or x.dtype != torch.bfloat16:
             return None
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
