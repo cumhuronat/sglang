@@ -134,6 +134,12 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
 
+    def set_embed(self, embed):
+        del self.model.embed_tokens.weight
+        self.model.embed_tokens.weight = embed
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+
     def set_lm_head_from_target(self, target_lm_head):
         if self.config.tie_word_embeddings:
             return

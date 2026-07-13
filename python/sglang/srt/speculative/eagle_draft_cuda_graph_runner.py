@@ -397,7 +397,12 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             need_top_p_sampling=False,
             need_top_k_sampling=False,
             need_min_p_sampling=False,
-            vocab_size=self.model_runner.model_config.vocab_size,
+            # FR-Spec: the draft's logits cover only the hot vocab.
+            vocab_size=(
+                len(self.eagle_worker.hot_token_id)
+                if self.eagle_worker.hot_token_id is not None
+                else self.model_runner.model_config.vocab_size
+            ),
         )
 
         forward_batch = ForwardBatch(

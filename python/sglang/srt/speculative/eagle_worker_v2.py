@@ -1,6 +1,8 @@
 import contextlib
+import copy
 import logging
 import time
+from collections import OrderedDict
 from typing import List, Optional, Tuple
 
 import torch
@@ -131,6 +133,101 @@ def _get_plan_stream(
         return plan_stream, plan_stream_ctx
     else:
         return None, contextlib.nullcontext()
+
+
+def _dequantize_hot_marlin_fp4_lm_head(
+    target_lm_head: torch.nn.Module, hot_token_id: torch.Tensor
+) -> torch.Tensor:
+    """Materialize the hot-vocab rows of a W4A16-NVFP4 (marlin) lm_head in bf16.
+
+    Marlin's repacked weight interleaves columns inside 16x64 tiles, so the hot
+    vocab rows cannot be gathered from the packed tensor. Instead run the
+    layer's own GEMM against an identity matrix — the output is W^T exactly as
+    marlin dequantizes it — and keep only the hot columns. ~2.5 GB transient
+    for the full W^T; the returned head is [hot_vocab, hidden] bf16.
+    """
+    num_hidden = target_lm_head.input_size_per_partition
+    eye = torch.eye(num_hidden, dtype=torch.bfloat16, device=hot_token_id.device)
+    w_t = target_lm_head.quant_method.apply(target_lm_head, eye)  # [hidden, vocab]
+    if int(hot_token_id.max()) >= w_t.shape[1] or int(hot_token_id.min()) < 0:
+        raise ValueError(
+            f"speculative token map ids span [{int(hot_token_id.min())}, "
+            f"{int(hot_token_id.max())}] but the target lm_head vocab is {w_t.shape[1]}"
+        )
+    hot_head = w_t[:, hot_token_id].t().contiguous()
+    del w_t, eye
+    torch.cuda.empty_cache()
+    return hot_head
+
+
+def _quantize_fp8_hot_lm_head(
+    hot_head: torch.Tensor, template_lm_head: torch.nn.Module
+) -> torch.nn.Module:
+    """Per-tensor fp8 requant of a dequantized bf16 hot-vocab draft lm_head.
+
+    Halves the draft's lm_head bytes per forward vs the bf16 head. Activations
+    quantize dynamically (input_scale None). Draft-only numerics — the target
+    verify path is untouched, so the output distribution is preserved.
+    """
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptFp8Config,
+        ModelOptFp8LinearMethod,
+    )
+
+    num_hot_vocab = hot_head.shape[0]
+    scale = hot_head.abs().amax().float() / torch.finfo(torch.float8_e4m3fn).max
+    weight = (hot_head.float() / scale).to(torch.float8_e4m3fn)
+
+    hot_lm_head = copy.copy(template_lm_head)
+    hot_lm_head._parameters = OrderedDict()
+    # [K, N] with stride(0) == 1, the column-major layout fp8_scaled_mm expects
+    hot_lm_head.weight = torch.nn.Parameter(weight.t(), requires_grad=False)
+    hot_lm_head.weight_scale = torch.nn.Parameter(
+        scale.expand(num_hot_vocab).contiguous(), requires_grad=False
+    )
+    hot_lm_head.input_scale = None
+    hot_lm_head.quant_method = ModelOptFp8LinearMethod(
+        ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+    )
+    return hot_lm_head
+
+
+def _slice_modelopt_fp8_lm_head(
+    target_lm_head: torch.nn.Module, hot_token_id: torch.Tensor
+) -> torch.nn.Module:
+    """Build a reduced-vocab copy of a ModelOpt fp8 lm_head for FR-Spec drafting.
+
+    ModelOptFp8LinearMethod.process_weights_after_loading stores the weight
+    transposed as [hidden, vocab] with stride(0) == 1 (the column-major layout
+    fp8_scaled_mm requires), so the hot slice must gather the vocab dimension
+    and preserve that layout. fp8 tensors have no index kernels; gather through
+    a uint8 view. The copy keeps the target's quant_method and input_scale so
+    _compute_lm_head stays on the quantized path.
+    """
+    weight = target_lm_head.weight
+    num_hidden, num_vocab = weight.shape
+    if int(hot_token_id.max()) >= num_vocab or int(hot_token_id.min()) < 0:
+        raise ValueError(
+            f"speculative token map ids span [{int(hot_token_id.min())}, "
+            f"{int(hot_token_id.max())}] but the target lm_head vocab is {num_vocab}"
+        )
+    rows = weight.t().contiguous().view(torch.uint8)  # [vocab, hidden] bytes
+    hot_weight = (
+        rows.index_select(0, hot_token_id).view(torch.float8_e4m3fn).t()
+    )  # [hidden, hot_vocab], stride(0) == 1 again
+
+    weight_scale = target_lm_head.weight_scale
+    if weight_scale.numel() == num_vocab:
+        # A per-tensor scale broadcast to channelwise length: slice it to the
+        # new N so the channelwise gates in apply_fp8_linear keep passing.
+        weight_scale = weight_scale[hot_token_id]
+
+    hot_lm_head = copy.copy(target_lm_head)
+    hot_lm_head._parameters = OrderedDict()
+    hot_lm_head.weight = torch.nn.Parameter(hot_weight, requires_grad=False)
+    hot_lm_head.weight_scale = torch.nn.Parameter(weight_scale, requires_grad=False)
+    hot_lm_head.input_scale = target_lm_head.input_scale
+    return hot_lm_head
 
 
 class EagleDraftWorker(EagleDraftWorkerBase):
@@ -365,9 +462,38 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         else:
             if self.hot_token_id is not None:
-                head = head.clone()
                 self.hot_token_id = self.hot_token_id.to(head.device)
-                head.data = head.data[self.hot_token_id]
+                quant_method_name = (
+                    type(target_lm_head.quant_method).__name__
+                    if target_lm_head is not None
+                    else None
+                )
+                # A raw slice of a quantized `head` is wrong twice over: it
+                # indexes a transposed/packed layout with vocab ids (OOB device
+                # assert) and drops the quant metadata on the way into the
+                # draft's unquantized lm_head (torch.matmul has no fp8 kernel).
+                if quant_method_name == "ModelOptFp8LinearMethod":
+                    # Share a reduced-vocab fp8 module copy on the quant path.
+                    self.draft_runner.model.set_embed(embed)
+                    self.draft_runner.model.set_lm_head_from_target(
+                        _slice_modelopt_fp8_lm_head(target_lm_head, self.hot_token_id)
+                    )
+                    return
+                elif quant_method_name == "ModelOptNvFp4A16LinearMethod":
+                    # Marlin-packed weights can't be gathered; dequantize the
+                    # hot rows to a bf16 head for the draft's unquantized path.
+                    head = _dequantize_hot_marlin_fp4_lm_head(
+                        target_lm_head, self.hot_token_id
+                    )
+                    if envs.SGLANG_ENABLE_EAGLE_FP8_HOT_LM_HEAD.get():
+                        self.draft_runner.model.set_embed(embed)
+                        self.draft_runner.model.set_lm_head_from_target(
+                            _quantize_fp8_hot_lm_head(head, target_lm_head)
+                        )
+                        return
+                else:
+                    head = head.clone()
+                    head.data = head.data[self.hot_token_id]
 
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)

@@ -730,6 +730,12 @@ class Envs:
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
     # capacity).
     SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH = EnvBool(False)
+    # Requantize the FR-Spec hot-vocab draft lm_head to per-tensor fp8 with
+    # dynamic activation quant (instead of keeping the bf16 dequant of the
+    # marlin target head). Halves draft lm_head bytes per forward; draft-only
+    # numerics (target verify untouched), so the output distribution is
+    # preserved — accept length may take a small haircut.
+    SGLANG_ENABLE_EAGLE_FP8_HOT_LM_HEAD = EnvBool(False)
     # Use the split-KV (flash-decode) kernel for EAGLE target-verify on the
     # Triton backend (ROCm). Only active at speculative topk == 1; falls back to
     # extend_attention_fwd for unsupported cases or when set false (e.g. for
