@@ -16,6 +16,13 @@ def test_fused_linear_regex_targets_use_fallback_mapping():
     assert find_matched_target(layer_name, Module(), targets) == targets[0]
 
 
+def test_fused_gdn_regex_targets_use_fallback_mapping():
+    targets = [r"re:.*linear_attn\.(in_proj_qkv|in_proj_z)$"]
+    layer_name = "model.language_model.layers.0.linear_attn.in_proj_qkvz"
+
+    assert find_matched_target(layer_name, Module(), targets) == targets[0]
+
+
 def test_fused_linear_ignore_uses_fallback_mapping():
     layer_name = "model.language_model.layers.0.mlp.gate_up_proj"
     ignore = [
