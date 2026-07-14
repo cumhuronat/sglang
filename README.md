@@ -21,6 +21,50 @@
 <a href="https://github.com/sgl-project/sgl-learning-materials?tab=readme-ov-file#slides"><b>Slides</b></a>
 </p>
 
+## About This Fork
+
+This is an experimental SGLang fork focused on single-user EAGLE speculative decoding
+for Qwen3.6-27B on NVIDIA Blackwell SM120 GPUs. It is based on upstream SGLang and adds
+model-specific kernels, dispatch policies, quantized draft-head support, and
+compressed-tensors compatibility developed for an RTX PRO 6000 Blackwell workstation.
+
+The optimized configuration uses EAGLE s6/k8/d16, a 64k hot-token vocabulary, and
+BF16 Mamba state. On `nvidia/Qwen3.6-27B-NVFP4`, it improved single-request decode from
+the frozen SGLang baseline of 120.3 tok/s to approximately 166 tok/s pooled. Results
+were measured at concurrency 1 with 512-token generations; absolute throughput varies
+with GPU clock and temperature.
+
+Key changes include:
+
+- Automatic Triton FP8 GEMM dispatch for small-M decode workloads on SM120 while
+  retaining CUTLASS for larger prefill workloads.
+- A fused GDN QKVZBA split supporting Qwen3.6's ratio-3 value/key head grouping.
+- BF16 Mamba state and an SM120-tuned GDN verification tile.
+- Quantized FR-Spec hot-vocabulary heads, including a Marlin-backed NVFP4 path and
+  channelwise FP8 support.
+- Online FP8 conversion of dense MTP draft projections.
+- Configurable Marlin tiles and pipeline stages, plus dedicated small-M benchmarks.
+- A small-M FP8 MMA kernel retained as an opt-in alternative.
+- Loading support for mixed-precision compressed-tensors checkpoints, including
+  `unsloth/Qwen3.6-27B-NVFP4`.
+- WSL2-specific runtime kill switches and compatibility fixes.
+
+The major dispatch and default changes have environment-variable kill switches. Notable
+controls include:
+
+- `USE_TRITON_W8A8_FP8_KERNEL`
+- `SGLANG_USE_FP8_SMALL_M_MMA`
+- `SGLANG_ENABLE_EAGLE_MARLIN_HOT_LM_HEAD`
+- `SGLANG_EAGLE_DRAFT_FP8_SCOPE`
+- `SGLANG_GDN_VERIFY_BV`
+- `SGLANG_MARLIN_TILE_OVERRIDES`
+- `SGLANG_MARLIN_PIPE_STAGES`
+
+This fork is tuned for the stated model, workload, and hardware. Other models, GPUs,
+batch sizes, and prefill-heavy workloads should be benchmarked independently. For the
+experiment history, quality gates, stopped approaches, and complete measurements, see
+the parent repository's `docs/kernel-program-ledger.md`.
+
 ## News
 - [2026/06] 🔥 The next generation of speculative decoding: DFlash and Spec V2 ([blog](https://lmsys.org/blog/2026-06-15-next-generation-speculative-decoding-dflash-v2/)).
 - [2026/04] 🔥 DeepSeek-V4 on Day 0: From Fast Inference to Verified RL with SGLang and Miles ([blog](https://lmsys.org/blog/2026-04-25-deepseek-v4/)).
