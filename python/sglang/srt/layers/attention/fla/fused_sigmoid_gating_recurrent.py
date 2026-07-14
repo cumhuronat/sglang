@@ -290,7 +290,18 @@ def fused_sigmoid_gating_delta_rule_update(
     bv_override = envs.SGLANG_GDN_VERIFY_BV.get()
     if bv_override < 0 or (bv_override and bv_override & (bv_override - 1)):
         raise ValueError("SGLANG_GDN_VERIFY_BV must be zero or a positive power of two")
-    BV = bv_override or min(triton.next_power_of_2(V), 32)
+    use_sm120_bf16_verify_tile = (
+        bv_override == 0
+        and intermediate_states_buffer is not None
+        and intermediate_states_buffer.dtype == torch.bfloat16
+        and T > 1
+        and torch.cuda.get_device_capability(q.device)[0] == 12
+    )
+    BV = (
+        bv_override
+        or (8 if use_sm120_bf16_verify_tile else 0)
+        or min(triton.next_power_of_2(V), 32)
+    )
     if BV > triton.next_power_of_2(V):
         raise ValueError("SGLANG_GDN_VERIFY_BV cannot exceed the padded value dimension")
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
