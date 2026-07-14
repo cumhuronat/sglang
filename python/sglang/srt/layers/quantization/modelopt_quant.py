@@ -1834,6 +1834,19 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         )
         del layer.weight_scale_2
 
+        # A Marlin-repacked tensor cannot be sliced by output row. FR-Spec can
+        # opt into a short-lived raw sidecar for the large target lm_head, then
+        # gather and repack only its hot vocabulary during draft initialization.
+        if (
+            envs.SGLANG_ENABLE_EAGLE_MARLIN_HOT_LM_HEAD.get()
+            and layer.output_size_per_partition >= 65536
+        ):
+            layer._eagle_raw_nvfp4_weight = layer.weight.detach().clone()
+            layer._eagle_raw_nvfp4_weight_scale = layer.weight_scale.detach().clone()
+            layer._eagle_raw_nvfp4_global_scale = (
+                layer.weight_global_scale.detach().clone()
+            )
+
         if self.quant_config.group_size != 16:
             raise ValueError(
                 f"NVFP4A16 Marlin requires group_size=16, got {self.quant_config.group_size}."

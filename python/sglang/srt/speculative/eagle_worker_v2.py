@@ -160,6 +160,58 @@ def _dequantize_hot_marlin_fp4_lm_head(
     return hot_head
 
 
+def _slice_raw_nvfp4_lm_head_for_marlin(
+    target_lm_head: torch.nn.Module, hot_token_id: torch.Tensor
+) -> torch.nn.Module:
+    """Gather hot rows before Marlin packing, then build a reduced W4A16 head."""
+    from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+        prepare_nvfp4_layer_for_marlin,
+    )
+
+    raw_weight = target_lm_head._eagle_raw_nvfp4_weight
+    raw_scale = target_lm_head._eagle_raw_nvfp4_weight_scale
+    num_vocab = raw_weight.shape[0]
+    min_id, max_id = int(hot_token_id.min()), int(hot_token_id.max())
+    if min_id < 0 or max_id >= num_vocab:
+        raise ValueError(
+            f"speculative token map ids span [{min_id}, {max_id}] "
+            f"but the target lm_head vocab is {num_vocab}"
+        )
+    if hot_token_id.numel() % 64:
+        raise ValueError("Marlin hot vocabulary size must be a multiple of 64")
+
+    hot_lm_head = copy.copy(target_lm_head)
+    hot_lm_head._parameters = OrderedDict()
+    hot_lm_head.output_size_per_partition = hot_token_id.numel()
+    hot_lm_head.logical_widths = [hot_token_id.numel()]
+    hot_lm_head.weight = torch.nn.Parameter(
+        raw_weight.index_select(0, hot_token_id).contiguous(), requires_grad=False
+    )
+    # CUDA has no index_select kernel for fp8; gather the byte representation.
+    hot_scale = (
+        raw_scale.view(torch.uint8)
+        .index_select(0, hot_token_id)
+        .view(raw_scale.dtype)
+        .contiguous()
+    )
+    hot_lm_head.weight_scale = torch.nn.Parameter(hot_scale, requires_grad=False)
+    hot_lm_head.weight_global_scale = torch.nn.Parameter(
+        target_lm_head._eagle_raw_nvfp4_global_scale.clone(), requires_grad=False
+    )
+    prepare_nvfp4_layer_for_marlin(hot_lm_head)
+    return hot_lm_head
+
+
+def _release_raw_nvfp4_lm_head_sidecar(target_lm_head: torch.nn.Module) -> None:
+    for name in (
+        "_eagle_raw_nvfp4_weight",
+        "_eagle_raw_nvfp4_weight_scale",
+        "_eagle_raw_nvfp4_global_scale",
+    ):
+        if hasattr(target_lm_head, name):
+            delattr(target_lm_head, name)
+
+
 def _quantize_fp8_hot_lm_head(
     hot_head: torch.Tensor, template_lm_head: torch.nn.Module
 ) -> torch.nn.Module:
@@ -480,6 +532,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     )
                     return
                 elif quant_method_name == "ModelOptNvFp4A16LinearMethod":
+                    if envs.SGLANG_ENABLE_EAGLE_MARLIN_HOT_LM_HEAD.get():
+                        if not hasattr(target_lm_head, "_eagle_raw_nvfp4_weight"):
+                            raise RuntimeError(
+                                "Marlin hot lm_head requested but the raw NVFP4 "
+                                "sidecar was not retained during target loading"
+                            )
+                        hot_lm_head = _slice_raw_nvfp4_lm_head_for_marlin(
+                            target_lm_head, self.hot_token_id
+                        )
+                        _release_raw_nvfp4_lm_head_sidecar(target_lm_head)
+                        torch.cuda.empty_cache()
+                        self.draft_runner.model.set_embed(embed)
+                        self.draft_runner.model.set_lm_head_from_target(hot_lm_head)
+                        return
+
                     # Marlin-packed weights can't be gathered; dequantize the
                     # hot rows to a bf16 head for the draft's unquantized path.
                     head = _dequantize_hot_marlin_fp4_lm_head(

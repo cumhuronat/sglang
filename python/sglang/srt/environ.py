@@ -744,6 +744,10 @@ class Envs:
     # numerics (target verify untouched), so the output distribution is
     # preserved — accept length may take a small haircut.
     SGLANG_ENABLE_EAGLE_FP8_HOT_LM_HEAD = EnvBool(False)
+    # Build the FR-Spec hot-vocab draft lm_head directly from the target's raw
+    # W4A16 NVFP4 checkpoint tensors and run it with Marlin. The raw sidecar is
+    # retained only during model initialization and released after slicing.
+    SGLANG_ENABLE_EAGLE_MARLIN_HOT_LM_HEAD = EnvBool(False)
     # Use the split-KV (flash-decode) kernel for EAGLE target-verify on the
     # Triton backend (ROCm). Only active at speculative topk == 1; falls back to
     # extend_attention_fwd for unsupported cases or when set false (e.g. for
