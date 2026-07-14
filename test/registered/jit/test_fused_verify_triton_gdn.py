@@ -235,5 +235,55 @@ def test_mtp_single_step_decode(N: int):
     assert state_fail_rate < 0.01, f"State mismatch: fail_rate={state_fail_rate:.2f}%"
 
 
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+def test_mtp_bf16_intermediate_state_cache():
+    """BF16 verify states stay close while persistent state remains FP32."""
+    N, T, H, HV, K, V = 1, 16, 16, 48, 128, 128
+    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
+        N, T, H, HV, K, V
+    )
+    intermediate_indices = torch.arange(N, dtype=torch.int32, device="cuda")
+    retrieve_parent_token = torch.arange(T, dtype=torch.int32, device="cuda")[
+        None
+    ]
+    retrieve_parent_token[:, 1:] -= 1
+    cache_fp32 = torch.empty((N, T, HV, K, V), dtype=torch.float32, device="cuda")
+    cache_bf16 = torch.empty((N, T, HV, K, V), dtype=torch.bfloat16, device="cuda")
+
+    out_fp32 = run_fused_mtp(
+        A_log,
+        dt_bias,
+        q,
+        k,
+        v,
+        a,
+        b,
+        state,
+        indices,
+        cu_seqlens,
+        intermediate_states_buffer=cache_fp32,
+        intermediate_state_indices=intermediate_indices,
+        retrieve_parent_token=retrieve_parent_token,
+    )
+    out_bf16 = run_fused_mtp(
+        A_log,
+        dt_bias,
+        q,
+        k,
+        v,
+        a,
+        b,
+        state,
+        indices,
+        cu_seqlens,
+        intermediate_states_buffer=cache_bf16,
+        intermediate_state_indices=intermediate_indices,
+        retrieve_parent_token=retrieve_parent_token,
+    )
+
+    torch.testing.assert_close(out_bf16, out_fp32, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(cache_bf16.float(), cache_fp32, rtol=2e-2, atol=2e-2)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

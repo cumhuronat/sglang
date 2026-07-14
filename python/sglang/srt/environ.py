@@ -782,6 +782,9 @@ class Envs:
     # Mamba
     SGLANG_MAMBA_CONV_DTYPE = EnvStr("bfloat16")
     SGLANG_MAMBA_SSM_DTYPE = EnvStr(None)
+    # Keep persistent Mamba/GDN state in its configured dtype while caching
+    # target-verify intermediate states in bf16 to halve store traffic.
+    SGLANG_GDN_INTERMEDIATE_STATE_BF16 = EnvBool(False)
 
     # Unified Radix Tree
     SGLANG_ENABLE_UNIFIED_RADIX_TREE = EnvBool(False)

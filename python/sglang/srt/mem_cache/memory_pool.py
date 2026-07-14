@@ -507,7 +507,11 @@ class MambaPool:
                         temporal_state_shape[1],
                         temporal_state_shape[2],
                     ),
-                    dtype=ssm_dtype,
+                    dtype=(
+                        torch.bfloat16
+                        if envs.SGLANG_GDN_INTERMEDIATE_STATE_BF16.get()
+                        else ssm_dtype
+                    ),
                     device="cuda",
                 )
                 # Cache intermediate conv windows (last K-1 inputs) per draft token

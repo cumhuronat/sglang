@@ -153,7 +153,7 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
         conv_elems = 512
 
         ssm_states0 = torch.randn(
-            (L, C, ssm_elems), device=device, dtype=torch.bfloat16
+            (L, C, ssm_elems), device=device, dtype=torch.float32
         )
         conv_states0 = torch.randn(
             (L, C, conv_elems), device=device, dtype=torch.bfloat16

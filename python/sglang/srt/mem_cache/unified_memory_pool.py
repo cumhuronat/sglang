@@ -34,6 +34,7 @@ from torch.profiler import record_function
 
 from sglang.kernels.ops.kvcache.cache_move import store_cache_4d_kernel
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.layout.page_major import (
     build_page_major_mamba_views,
     build_page_major_mha_views,
@@ -563,7 +564,11 @@ class UnifiedMambaPool(MambaPool):
                         temporal_state_shape[1],
                         temporal_state_shape[2],
                     ),
-                    dtype=ssm_dtype,
+                    dtype=(
+                        torch.bfloat16
+                        if envs.SGLANG_GDN_INTERMEDIATE_STATE_BF16.get()
+                        else ssm_dtype
+                    ),
                     device=unified_buffer.device,
                 )
                 intermediate_conv_window_cache = [
