@@ -626,8 +626,26 @@ void marlin_mm(
     // Set thread config
     exec_config_t exec_cfg;
     thread_config_t thread_tfg;
-    if (thread_k != -1 && thread_n != -1) {
-      thread_tfg = thread_config_t{thread_k, thread_n, default_threads};
+    host::RuntimeCheck(
+        (thread_k == -1) == (thread_n == -1),
+        "thread_k and thread_n must either both be -1 (auto) or both be set. Got thread_k = ",
+        thread_k,
+        ", thread_n = ",
+        thread_n);
+    if (thread_k != -1) {
+      // All compiled Marlin tiles use one warp per 64 elements of the KxN
+      // thread tile: 128x128 -> 256 threads, 64x128/128x64 -> 128 threads.
+      // Keeping this derived also supports the conditional 64x256 tile.
+      int override_num_threads = thread_k * thread_n / 64;
+      host::RuntimeCheck(
+          override_num_threads == 128 || override_num_threads == 256,
+          "Unsupported explicit Marlin tile thread count = ",
+          override_num_threads,
+          " for thread_k = ",
+          thread_k,
+          ", thread_n = ",
+          thread_n);
+      thread_tfg = thread_config_t{thread_k, thread_n, override_num_threads};
       exec_cfg = exec_config_t{1, thread_tfg};
       host::RuntimeCheck(prob_n % thread_n == 0, "prob_n = ", prob_n, " is not divisible by thread_n = ", thread_n);
       host::RuntimeCheck(prob_k % thread_k == 0, "prob_k = ", prob_k, " is not divisible by thread_k = ", thread_k);
@@ -802,7 +820,9 @@ void gptq_marlin_gemm(
     bool is_k_full,
     bool use_atomic_add,
     bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float,
+    int64_t thread_k,
+    int64_t thread_n) {
   using namespace host;
 
   ScalarType const b_q_type = ScalarType::from_id(b_q_type_id);
@@ -961,9 +981,12 @@ void gptq_marlin_gemm(
   RuntimeCheck(
       workspace.size(0) >= sms, "workspace.size(0) = ", workspace.size(0), " is below min_workspace_size = ", sms);
 
-  // Hardcoded defaults (auto config)
-  int thread_k_init = -1;
-  int thread_n_init = -1;
+  RuntimeCheck(
+      (thread_k == -1) == (thread_n == -1),
+      "thread_k and thread_n must either both be -1 (auto) or both be set. Got thread_k = ",
+      thread_k,
+      ", thread_n = ",
+      thread_n);
 
   // Compute c_tmp and a_tmp pointers
   // c_tmp and a_tmp are pre-allocated by caller
@@ -992,8 +1015,8 @@ void gptq_marlin_gemm(
       group_size,
       dev,
       stream,
-      thread_k_init,
-      thread_n_init,
+      static_cast<int>(thread_k),
+      static_cast<int>(thread_n),
       sms,
       use_atomic_add,
       use_fp32_reduce,

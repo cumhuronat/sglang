@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.jit_kernel.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernel_api_logging import debug_kernel_api
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sgl_kernel.scalar_type import ScalarType
@@ -13,6 +15,49 @@ if TYPE_CHECKING:
 
 # Constants matching device::marlin:: in marlin.cuh
 _MAX_THREAD_N = 256
+
+
+@functools.cache
+def _parse_tile_overrides(raw: str) -> dict[tuple[int, int], tuple[int, int]]:
+    """Parse ``N,K:thread_k,thread_n`` entries separated by semicolons."""
+    overrides: dict[tuple[int, int], tuple[int, int]] = {}
+    if not raw.strip():
+        return overrides
+
+    for entry in raw.split(";"):
+        try:
+            shape, tile = entry.strip().split(":", maxsplit=1)
+            size_n, size_k = (int(value.strip()) for value in shape.split(","))
+            thread_k, thread_n = (int(value.strip()) for value in tile.split(","))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "SGLANG_MARLIN_TILE_OVERRIDES must use 'N,K:thread_k,thread_n;...' syntax"
+            ) from exc
+        if min(size_n, size_k, thread_k, thread_n) <= 0:
+            raise ValueError("Marlin tile override values must all be positive")
+        if thread_k % 64 != 0 or thread_n % 64 != 0:
+            raise ValueError("Marlin thread_k/thread_n overrides must be multiples of 64")
+        key = (size_n, size_k)
+        if key in overrides:
+            raise ValueError(f"Duplicate Marlin tile override for N,K={key}")
+        overrides[key] = (thread_k, thread_n)
+    return overrides
+
+
+def _resolve_tile_override(
+    size_n: int,
+    size_k: int,
+    thread_k: Optional[int],
+    thread_n: Optional[int],
+) -> tuple[int, int]:
+    if (thread_k is None) != (thread_n is None):
+        raise ValueError("thread_k and thread_n must be provided together")
+    if thread_k is not None:
+        assert thread_n is not None
+        return thread_k, thread_n
+    return _parse_tile_overrides(envs.SGLANG_MARLIN_TILE_OVERRIDES.get()).get(
+        (size_n, size_k), (-1, -1)
+    )
 
 
 @cache_once
@@ -51,6 +96,8 @@ def gptq_marlin_gemm(
     use_atomic_add: bool = False,
     use_fp32_reduce: bool = False,
     is_zp_float: bool = False,
+    thread_k: Optional[int] = None,
+    thread_n: Optional[int] = None,
 ) -> torch.Tensor:
     device = a.device
 
@@ -94,6 +141,10 @@ def gptq_marlin_gemm(
     g_idx_t = _or_empty(g_idx, device, torch.int32)
     perm_t = _or_empty(perm, device, torch.int32)
 
+    thread_k_value, thread_n_value = _resolve_tile_override(
+        size_n, size_k, thread_k, thread_n
+    )
+
     module = _jit_gptq_marlin_module(a.dtype)
     module.gptq_marlin_gemm(
         a,
@@ -112,6 +163,8 @@ def gptq_marlin_gemm(
         use_atomic_add,
         use_fp32_reduce,
         is_zp_float,
+        thread_k_value,
+        thread_n_value,
     )
 
     return c

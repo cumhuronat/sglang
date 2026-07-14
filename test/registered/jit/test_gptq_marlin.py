@@ -4,8 +4,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 from sgl_kernel.scalar_type import scalar_types
-
-from sglang.jit_kernel.gptq_marlin import gptq_marlin_gemm
+from sglang.jit_kernel.gptq_marlin import (
+    _parse_tile_overrides,
+    _resolve_tile_override,
+    gptq_marlin_gemm,
+)
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.marlin_utils import (
     check_marlin_supported,
     marlin_make_workspace,
@@ -32,6 +36,71 @@ MNK_FACTORS = [
     (13, 17, 67),
     (257, 13, 11),
 ]
+
+
+def test_marlin_tile_override_parser():
+    assert _parse_tile_overrides("") == {}
+    assert _parse_tile_overrides("34816,5120:64,128; 5120,17408:128,64") == {
+        (34816, 5120): (64, 128),
+        (5120, 17408): (128, 64),
+    }
+    with pytest.raises(ValueError, match="syntax"):
+        _parse_tile_overrides("34816x5120=64x128")
+    with pytest.raises(ValueError, match="Duplicate"):
+        _parse_tile_overrides("256,256:64,128;256,256:128,64")
+
+
+def test_marlin_tile_override_resolution():
+    with envs.SGLANG_MARLIN_TILE_OVERRIDES.override("256,512:64,128"):
+        assert _resolve_tile_override(256, 512, None, None) == (64, 128)
+        assert _resolve_tile_override(512, 256, None, None) == (-1, -1)
+        assert _resolve_tile_override(256, 512, 128, 64) == (128, 64)
+    with pytest.raises(ValueError, match="provided together"):
+        _resolve_tile_override(256, 512, 64, None)
+
+
+@pytest.mark.parametrize("thread_k,thread_n", [(128, 128), (64, 128), (128, 64)])
+def test_nvfp4_marlin_small_m_explicit_tile(thread_k, thread_n):
+    torch.manual_seed(0)
+    size_m, size_n, size_k = 16, 256, 256
+    dtype = torch.bfloat16
+    group_size = 16
+
+    a_input = torch.randn((size_m, size_k), dtype=dtype, device="cuda") / 10
+    fp4_weight, scales, global_scale, weight_ref = make_nvfp4_weight_and_ref(
+        size_n, size_k, dtype, group_size=group_size
+    )
+
+    layer = torch.nn.Module()
+    layer.quant_config = SimpleNamespace(group_size=group_size)
+    layer.output_size_per_partition = size_n
+    layer.input_size_per_partition = size_k
+    layer.params_dtype = dtype
+    layer.weight = torch.nn.Parameter(fp4_weight, requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(scales, requires_grad=False)
+    layer.weight_global_scale = torch.nn.Parameter(global_scale.reshape(1), requires_grad=False)
+    prepare_nvfp4_layer_for_marlin(layer)
+
+    output = gptq_marlin_gemm(
+        a_input,
+        None,
+        layer.weight,
+        layer.weight_scale,
+        layer.weight_global_scale,
+        None,
+        None,
+        None,
+        layer.workspace,
+        scalar_types.float4_e2m1f,
+        size_m,
+        size_n,
+        size_k,
+        use_fp32_reduce=True,
+        thread_k=thread_k,
+        thread_n=thread_n,
+    )
+    output_ref = torch.matmul(a_input, weight_ref.T)
+    torch.testing.assert_close(output, output_ref, rtol=0.04, atol=0.04)
 
 
 @pytest.mark.parametrize("k_chunk", [128])
