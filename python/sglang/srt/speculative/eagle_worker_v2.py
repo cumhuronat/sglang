@@ -189,10 +189,7 @@ def _slice_raw_nvfp4_lm_head_for_marlin(
     )
     # CUDA has no index_select kernel for fp8; gather the byte representation.
     hot_scale = (
-        raw_scale.view(torch.uint8)
-        .index_select(0, hot_token_id)
-        .view(raw_scale.dtype)
-        .contiguous()
+        raw_scale.view(torch.uint8).index_select(0, hot_token_id).view(raw_scale.dtype).contiguous()
     )
     hot_lm_head.weight_scale = torch.nn.Parameter(hot_scale, requires_grad=False)
     hot_lm_head.weight_global_scale = torch.nn.Parameter(
@@ -244,17 +241,15 @@ def _quantize_fp8_hot_lm_head(
     return hot_lm_head
 
 
-def _slice_modelopt_fp8_lm_head(
+def _slice_fp8_lm_head(
     target_lm_head: torch.nn.Module, hot_token_id: torch.Tensor
 ) -> torch.nn.Module:
-    """Build a reduced-vocab copy of a ModelOpt fp8 lm_head for FR-Spec drafting.
+    """Build a reduced-vocab copy of a channelwise FP8 lm_head for FR-Spec.
 
-    ModelOptFp8LinearMethod.process_weights_after_loading stores the weight
-    transposed as [hidden, vocab] with stride(0) == 1 (the column-major layout
-    fp8_scaled_mm requires), so the hot slice must gather the vocab dimension
-    and preserve that layout. fp8 tensors have no index kernels; gather through
-    a uint8 view. The copy keeps the target's quant_method and input_scale so
-    _compute_lm_head stays on the quantized path.
+    ModelOpt and compressed-tensors channelwise FP8 both store the processed
+    weight transposed as [hidden, vocab]. The hot slice must gather the vocab
+    dimension and preserve that layout. FP8 tensors have no index kernels, so
+    gather through a uint8 view. The copy retains the original quant method.
     """
     weight = target_lm_head.weight
     num_hidden, num_vocab = weight.shape
@@ -327,9 +322,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             ctx = draft_tp_context(get_parallel().attn_tp_group)
         else:
             ctx = empty_context()
-        with (
-            ctx
-        ), speculative_moe_backend_context(), speculative_moe_a2a_backend_context():
+        with ctx, speculative_moe_backend_context(), speculative_moe_a2a_backend_context():
             self.draft_worker = TpModelWorker(
                 server_args=server_args,
                 gpu_id=gpu_id,
@@ -375,9 +368,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if self.server_args.speculative_use_rejection_sampling:
             target_vocab_size = self.target_worker.model_config.vocab_size
             draft_vocab_size = (
-                self.hot_token_id.shape[0]
-                if self.hot_token_id is not None
-                else target_vocab_size
+                self.hot_token_id.shape[0] if self.hot_token_id is not None else target_vocab_size
             )
             # FIXME: support reduced (hot) draft vocab by scattering draft probs
             # into the target vocab via the d2t map before the sampling kernel.
@@ -418,8 +409,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Reuse the first draft step's DSA indexer topk across the rest;
         # topk == 1 only (select_top_k_tokens reorders rows, desyncing indices).
         self.index_share_for_mtp_iteration = (
-            getattr(hf_config, "index_share_for_mtp_iteration", False)
-            and self.topk == 1
+            getattr(hf_config, "index_share_for_mtp_iteration", False) and self.topk == 1
         )
         # GLM-5.2 MTP IndexShare: seed reused indexer top-k from draft-extend
         # (last verified token), not draft-decode step 0.
@@ -443,9 +433,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         num_steps = self.speculative_num_steps
         sa = self.server_args
         decode_max_bs = (
-            sa.cuda_graph_config.decode.max_bs
-            if sa.cuda_graph_config is not None
-            else None
+            sa.cuda_graph_config.decode.max_bs if sa.cuda_graph_config is not None else None
         )
         max_bs = max(
             decode_max_bs or 0,
@@ -474,9 +462,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.hot_token_id = load_token_map(self.server_args.speculative_token_map)
             self.server_args.override(
                 "eagle_worker.hot_token_map",
-                json_model_override_args=(
-                    f'{{"hot_vocab_size": {len(self.hot_token_id)}}}'
-                ),
+                json_model_override_args=(f'{{"hot_vocab_size": {len(self.hot_token_id)}}}'),
             )
         else:
             self.hot_token_id = None
@@ -508,9 +494,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
             # grab hot token ids
             if self.draft_runner.model.hot_token_id is not None:
-                self.hot_token_id = self.draft_runner.model.hot_token_id.to(
-                    embed.device
-                )
+                self.hot_token_id = self.draft_runner.model.hot_token_id.to(embed.device)
 
         else:
             if self.hot_token_id is not None:
@@ -520,15 +504,23 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     if target_lm_head is not None
                     else None
                 )
+                compressed_scheme_name = (
+                    type(getattr(target_lm_head, "scheme", None)).__name__
+                    if target_lm_head is not None
+                    else None
+                )
                 # A raw slice of a quantized `head` is wrong twice over: it
                 # indexes a transposed/packed layout with vocab ids (OOB device
                 # assert) and drops the quant metadata on the way into the
                 # draft's unquantized lm_head (torch.matmul has no fp8 kernel).
-                if quant_method_name == "ModelOptFp8LinearMethod":
+                if quant_method_name == "ModelOptFp8LinearMethod" or (
+                    quant_method_name == "CompressedTensorsLinearMethod"
+                    and compressed_scheme_name == "CompressedTensorsW8A8Fp8"
+                ):
                     # Share a reduced-vocab fp8 module copy on the quant path.
                     self.draft_runner.model.set_embed(embed)
                     self.draft_runner.model.set_lm_head_from_target(
-                        _slice_modelopt_fp8_lm_head(target_lm_head, self.hot_token_id)
+                        _slice_fp8_lm_head(target_lm_head, self.hot_token_id)
                     )
                     return
                 elif quant_method_name == "ModelOptNvFp4A16LinearMethod":
@@ -549,9 +541,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
                     # Marlin-packed weights can't be gathered; dequantize the
                     # hot rows to a bf16 head for the draft's unquantized path.
-                    head = _dequantize_hot_marlin_fp4_lm_head(
-                        target_lm_head, self.hot_token_id
-                    )
+                    head = _dequantize_hot_marlin_fp4_lm_head(target_lm_head, self.hot_token_id)
                     if envs.SGLANG_ENABLE_EAGLE_FP8_HOT_LM_HEAD.get():
                         self.draft_runner.model.set_embed(embed)
                         self.draft_runner.model.set_lm_head_from_target(
@@ -582,9 +572,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.draft_attn_backend = draft_backend_factory.create_decode_backend()
 
         # Initialize draft extend attention backend (respects speculative_attention_mode setting)
-        self.draft_extend_attn_backend = (
-            draft_backend_factory.create_draft_extend_backend()
-        )
+        self.draft_extend_attn_backend = draft_backend_factory.create_draft_extend_backend()
 
         self.draft_runner.draft_attn_backend = self.draft_attn_backend
         if self.draft_extend_attn_backend is not None:
@@ -620,9 +608,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"num_tokens_per_bs={self.topk}, bs={capture_bs}, "
                 f"avail mem={before_mem:.2f} GB",
             )
-            self.cuda_graph_runner = Device2DraftCudaGraphRunner[
-                self.target_worker.device
-            ](self)
+            self.cuda_graph_runner = Device2DraftCudaGraphRunner[self.target_worker.device](self)
             after_mem = get_available_gpu_memory(self.device, self.gpu_id)
             log_info_on_rank0(
                 logger,
@@ -674,9 +660,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.draft_extend_attn_backend,
             tuple(graph_supported_backend_types),
         )
-        supports_cuda_draft_extend_graph = (
-            _is_cuda or _is_musa
-        ) and graph_supported_backend
+        supports_cuda_draft_extend_graph = (_is_cuda or _is_musa) and graph_supported_backend
         # Capture extend
         # TODO: support draft extend cuda graph for more attention backends
         if (
@@ -740,16 +724,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     self.cuda_graph_runner.execute(forward_batch)
                 )
             else:
-                if (
-                    not forward_batch.forward_mode.is_idle()
-                    and self.speculative_num_steps > 1
-                ):
+                if not forward_batch.forward_mode.is_idle() and self.speculative_num_steps > 1:
                     # Skip attention backend init for 1-step draft,
                     # `draft_forward` only does sample in this case.
                     self.draft_attn_backend.init_forward_metadata(forward_batch)
                     forward_batch.mark_forward_metadata_ready()
-                parent_list, top_scores_index, draft_tokens, draft_probs = (
-                    self.draft_forward(forward_batch)
+                parent_list, top_scores_index, draft_tokens, draft_probs = self.draft_forward(
+                    forward_batch
                 )
 
         if batch.forward_mode.is_idle():
@@ -771,9 +752,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         seq_lens_sum = batch.seq_lens_sum
         if seq_lens_sum is None:
             if tree_mask_buf is None:
-                max_context_len = (
-                    self.target_worker.model_runner.attn_backend.max_context_len
-                )
+                max_context_len = self.target_worker.model_runner.attn_backend.max_context_len
                 seq_lens_sum = batch.seq_lens.shape[0] * max_context_len
             else:
                 # tree_mask_buf preallocated -> kernel ignores seq_lens_sum.
@@ -853,8 +832,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             forward_batch.reuse_dsa_topk_indices = True
             # Keep the draft-extend seed so step 0 reuses it; else recompute it.
             if not (
-                self.seed_dsa_topk_from_draft_extend
-                and spec_info.dsa_topk_indices is not None
+                self.seed_dsa_topk_from_draft_extend and spec_info.dsa_topk_indices is not None
             ):
                 spec_info.dsa_topk_indices = None
         for i in range(self.speculative_num_steps):
@@ -891,9 +869,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             )
             with (
                 forward_context(
-                    ForwardContext(
-                        attn_backend=self.draft_attn_backend.attn_backends[i]
-                    )
+                    ForwardContext(attn_backend=self.draft_attn_backend.attn_backends[i])
                 ),
                 canary_index_ctx,
             ):
@@ -907,9 +883,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 )
                 draft_probs_list.append(probs)
             elif self.topk == 1 and not _is_hip:
-                topk_index = torch.argmax(
-                    logits_output.next_token_logits, dim=-1, keepdim=True
-                )
+                topk_index = torch.argmax(logits_output.next_token_logits, dim=-1, keepdim=True)
                 topk_p = torch.ones_like(topk_index, dtype=torch.float32)
             else:
                 probs = renorm_draft_probs(
@@ -934,10 +908,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             forward_batch.reuse_dsa_topk_indices = False
 
         # Organize the results
-        if (
-            self.topk == 1
-            and token_list[0].shape[0] <= self._topk1_parents_prealloc.shape[0]
-        ):
+        if self.topk == 1 and token_list[0].shape[0] <= self._topk1_parents_prealloc.shape[0]:
             # Chain topology: draft_tokens = concat of per-step tokens; the
             # full-length topk/sort/gather over score_list collapses to an
             # identity. parent_list and top_scores_index are runtime-invariant
@@ -1028,9 +999,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         if seed_from_extend:
             bs = forward_batch.batch_size
-            forward_batch.spec_info.dsa_seed_topk_capture = (
-                self._get_dsa_extend_topk_buf(bs)
-            )
+            forward_batch.spec_info.dsa_seed_topk_capture = self._get_dsa_extend_topk_buf(bs)
             forward_batch.spec_info.dsa_seed_topk_select = (
                 torch.cumsum(forward_batch.extend_seq_lens, dim=0) - 1
             ).long()
@@ -1090,9 +1059,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.dsa_extend_topk_buf = buf
         return buf[:num_tokens]
 
-    def _draft_extend_for_decode(
-        self, batch: ScheduleBatch, batch_result: GenerationBatchResult
-    ):
+    def _draft_extend_for_decode(self, batch: ScheduleBatch, batch_result: GenerationBatchResult):
         # Batch 2: Draft extend
         draft_extend_input = EagleDraftExtendInput(
             hidden_states=batch_result.logits_output.hidden_states,
@@ -1131,9 +1098,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             )
 
         if self.plan_stream:
-            torch.get_device_module(self.device).current_stream().wait_stream(
-                self.plan_stream
-            )
+            torch.get_device_module(self.device).current_stream().wait_stream(self.plan_stream)
 
         # Run draft extend batch in the main compute stream
         can_cuda_graph = (
@@ -1144,8 +1109,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Eager path publishes the indexer top-k into a worker buffer (the graph
         # path uses the runner's static buffer). Gathered at select_index below.
         if self.seed_dsa_topk_from_draft_extend and not can_cuda_graph:
-            forward_batch.spec_info.dsa_seed_topk_capture = (
-                self._get_dsa_extend_topk_buf(forward_batch.input_ids.shape[0])
+            forward_batch.spec_info.dsa_seed_topk_capture = self._get_dsa_extend_topk_buf(
+                forward_batch.input_ids.shape[0]
             )
 
         canary_ctx = (
@@ -1161,13 +1126,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         with canary_ctx:
             if can_cuda_graph:
-                draft_logits_output = self.cuda_graph_runner_for_draft_extend.execute(
-                    forward_batch
-                )
+                draft_logits_output = self.cuda_graph_runner_for_draft_extend.execute(forward_batch)
             else:
-                draft_logits_output = self.draft_runner.forward(
-                    forward_batch
-                ).logits_output
+                draft_logits_output = self.draft_runner.forward(forward_batch).logits_output
 
         maybe_detect_nan(
             draft_logits_output.next_token_logits,
@@ -1192,13 +1153,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
 
         # Reorganize the spec info for the next batch
-        draft_logits_output.next_token_logits = draft_logits_output.next_token_logits[
-            select_index
-        ]
+        draft_logits_output.next_token_logits = draft_logits_output.next_token_logits[select_index]
         if draft_logits_output.hidden_states is not None:
-            draft_logits_output.hidden_states = draft_logits_output.hidden_states[
-                select_index
-            ]
+            draft_logits_output.hidden_states = draft_logits_output.hidden_states[select_index]
         # The draft-extend graph only anchors full logits; selected-row topk is
         # owned by the worker for both graph and eager paths.
         if self.server_args.speculative_use_rejection_sampling:
@@ -1295,9 +1252,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
         # Some dummy tensors
-        self.num_new_pages_per_topk = torch.empty(
-            (), dtype=torch.int64, device=self.device
-        )
+        self.num_new_pages_per_topk = torch.empty((), dtype=torch.int64, device=self.device)
         self.extend_lens = torch.empty((), dtype=torch.int64, device=self.device)
 
         self.plan_stream, self.plan_stream_ctx = _get_plan_stream(self.device)
@@ -1339,9 +1294,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # Build adaptive runtime states after target and draft backends exist.
         if self.adaptive_controller is not None:
             with (
-                self._draft_worker.draft_tp_context(
-                    self._draft_worker.draft_runner.tp_group
-                ),
+                self._draft_worker.draft_tp_context(self._draft_worker.draft_runner.tp_group),
                 speculative_moe_backend_context(),
                 speculative_moe_a2a_backend_context(),
             ):
@@ -1397,20 +1350,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
             # Draft prefill
             with (
-                self.draft_worker.draft_tp_context(
-                    self.draft_worker.draft_runner.tp_group
-                ),
+                self.draft_worker.draft_tp_context(self.draft_worker.draft_runner.tp_group),
                 speculative_moe_backend_context(),
                 speculative_moe_a2a_backend_context(),
                 spec_stage_span("draft_extend"),
             ):
-                batch_output.next_draft_input = (
-                    self.draft_worker._draft_extend_for_prefill(
-                        batch,
-                        batch_output.logits_output.hidden_states,
-                        batch_output.next_token_ids,
-                        batch_output.logits_output.mm_input_embeds,
-                    )
+                batch_output.next_draft_input = self.draft_worker._draft_extend_for_prefill(
+                    batch,
+                    batch_output.logits_output.hidden_states,
+                    batch_output.next_token_ids,
+                    batch_output.logits_output.mm_input_embeds,
                 )
                 return batch_output
         else:
@@ -1439,9 +1388,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 verify_input = self._build_trivial_verify_input(batch)
             else:
                 with (
-                    self.draft_worker.draft_tp_context(
-                        self.draft_worker.draft_runner.tp_group
-                    ),
+                    self.draft_worker.draft_tp_context(self.draft_worker.draft_runner.tp_group),
                     speculative_moe_backend_context(),
                     speculative_moe_a2a_backend_context(),
                     spec_stage_span("draft"),
@@ -1460,9 +1407,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 self._stub_skipped_draft_extend(batch, batch_output)
             else:
                 with (
-                    self.draft_worker.draft_tp_context(
-                        self.draft_worker.draft_runner.tp_group
-                    ),
+                    self.draft_worker.draft_tp_context(self.draft_worker.draft_runner.tp_group),
                     speculative_moe_backend_context(),
                     speculative_moe_a2a_backend_context(),
                     spec_stage_span("draft_extend"),
@@ -1542,12 +1487,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
         next_draft_input: EagleDraftInput = batch_output.next_draft_input
         bs = batch.seq_lens.shape[0]
         device = self.device
-        next_draft_input.topk_p = torch.zeros(
-            (bs, self.topk), dtype=torch.float32, device=device
-        )
-        next_draft_input.topk_index = torch.zeros(
-            (bs, self.topk), dtype=torch.int64, device=device
-        )
+        next_draft_input.topk_p = torch.zeros((bs, self.topk), dtype=torch.float32, device=device)
+        next_draft_input.topk_index = torch.zeros((bs, self.topk), dtype=torch.int64, device=device)
         hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
             self.draft_worker.draft_runner
         )
@@ -1602,9 +1543,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
             target_graph_runner = None
             if not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
-                TargetGraphRunnerCls = (
-                    NPUGraphRunner if _is_npu else DecodeCudaGraphRunner
-                )
+                TargetGraphRunnerCls = NPUGraphRunner if _is_npu else DecodeCudaGraphRunner
                 target_graph_runner = TargetGraphRunnerCls(
                     target_model_runner,
                     attn_backend=target_attn_backend,
@@ -1669,9 +1608,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
         # Target side
         self._target_worker.model_runner.attn_backend = state.target_attn_backend
-        self._target_worker.model_runner.decode_cuda_graph_runner = (
-            state.target_graph_runner
-        )
+        self._target_worker.model_runner.decode_cuda_graph_runner = state.target_graph_runner
 
         # Sync server_args
         self.server_args.override(
@@ -1775,9 +1712,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
         # Correct some buffers due to the overlap plan
         if self.plan_stream:
-            torch.get_device_module(self.device).current_stream().wait_stream(
-                self.plan_stream
-            )
+            torch.get_device_module(self.device).current_stream().wait_stream(self.plan_stream)
             if (
                 _is_npu
                 and self._target_worker.model_runner.model_is_mrope
@@ -1973,9 +1908,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         return True, "Succeeded to update model weights."
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
-        success, message = self._draft_worker.draft_runner.update_weights_from_ipc(
-            recv_req
-        )
+        success, message = self._draft_worker.draft_runner.update_weights_from_ipc(recv_req)
         if not success:
             return success, message
         return True, "Succeeded to update model weights."
