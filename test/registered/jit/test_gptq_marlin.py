@@ -5,6 +5,7 @@ import pytest
 import torch
 from sgl_kernel.scalar_type import scalar_types
 from sglang.jit_kernel.gptq_marlin import (
+    _jit_gptq_marlin_module,
     _parse_tile_overrides,
     _resolve_tile_override,
     gptq_marlin_gemm,
@@ -57,6 +58,11 @@ def test_marlin_tile_override_resolution():
         assert _resolve_tile_override(256, 512, 128, 64) == (128, 64)
     with pytest.raises(ValueError, match="provided together"):
         _resolve_tile_override(256, 512, 64, None)
+
+
+def test_marlin_pipe_stages_validation():
+    with pytest.raises(ValueError, match=r"\[1, 8\]"):
+        _jit_gptq_marlin_module(torch.bfloat16, 0)
 
 
 @pytest.mark.parametrize("thread_k,thread_n", [(128, 128), (64, 128), (128, 64)])

@@ -61,13 +61,17 @@ def _resolve_tile_override(
 
 
 @cache_once
-def _jit_gptq_marlin_module(dtype: torch.dtype) -> Module:
-    args = make_cpp_args(dtype)
+def _jit_gptq_marlin_module(dtype: torch.dtype, pipe_stages: int) -> Module:
+    if not 1 <= pipe_stages <= 8:
+        raise ValueError(f"Marlin pipe stages must be in [1, 8], got {pipe_stages}")
+    cpp_args = make_cpp_args(dtype)
     return load_jit(
         "gptq_marlin",
-        *args,
+        *cpp_args,
+        f"stages{pipe_stages}",
         cuda_files=["gemm/marlin/gptq_marlin.cuh"],
-        cuda_wrappers=[("gptq_marlin_gemm", f"gptq_marlin_gemm<{args}>")],
+        cuda_wrappers=[("gptq_marlin_gemm", f"gptq_marlin_gemm<{cpp_args}>")],
+        extra_cuda_cflags=[f"-DMARLIN_PIPE_STAGES={pipe_stages}"],
     )
 
 
@@ -145,7 +149,9 @@ def gptq_marlin_gemm(
         size_n, size_k, thread_k, thread_n
     )
 
-    module = _jit_gptq_marlin_module(a.dtype)
+    module = _jit_gptq_marlin_module(
+        a.dtype, envs.SGLANG_MARLIN_PIPE_STAGES.get()
+    )
     module.gptq_marlin_gemm(
         a,
         b_q_weight,
