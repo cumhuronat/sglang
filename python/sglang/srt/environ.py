@@ -750,7 +750,7 @@ class Envs:
     SGLANG_ENABLE_EAGLE_MARLIN_HOT_LM_HEAD = EnvBool(True)
     # Online-quantize the dense MTP draft layer after loading. Supported values:
     # none, mlp (gate_up/down), body (MLP plus qkv/o projections).
-    SGLANG_EAGLE_DRAFT_FP8_SCOPE = EnvStr("none")
+    SGLANG_EAGLE_DRAFT_FP8_SCOPE = EnvStr("body")
     # Use the split-KV (flash-decode) kernel for EAGLE target-verify on the
     # Triton backend (ROCm). Only active at speculative topk == 1; falls back to
     # extend_attention_fwd for unsupported cases or when set false (e.g. for
