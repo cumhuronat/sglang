@@ -30,6 +30,10 @@ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.quantization.modelopt_quant import (
+    ModelOptFp8Config,
+    ModelOptFp8LinearMethod,
+)
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
@@ -41,6 +45,9 @@ logger = logging.getLogger(__name__)
 
 
 class Qwen3_5ForCausalLMMTP(nn.Module):
+
+    _DRAFT_FP8_MLP_SUFFIXES = ("mlp.gate_up_proj", "mlp.down_proj")
+    _DRAFT_FP8_ATTN_SUFFIXES = ("qkv_proj", "o_proj")
 
     def __init__(
         self,
@@ -409,7 +416,51 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                         )
 
             loaded_params.add(name)
+
+        self._maybe_online_quantize_draft_fp8()
         return loaded_params
+
+    def _maybe_online_quantize_draft_fp8(self) -> None:
+        scope = envs.SGLANG_EAGLE_DRAFT_FP8_SCOPE.get().lower()
+        if scope not in ("none", "mlp", "body"):
+            raise ValueError(
+                "SGLANG_EAGLE_DRAFT_FP8_SCOPE must be one of: none, mlp, body"
+            )
+        if scope == "none":
+            return
+
+        suffixes = self._DRAFT_FP8_MLP_SUFFIXES
+        if scope == "body":
+            suffixes += self._DRAFT_FP8_ATTN_SUFFIXES
+        fp8_config = ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+        converted = []
+        for name, layer in self.model.named_modules():
+            if not name.endswith(suffixes) or not hasattr(layer, "quant_method"):
+                continue
+            weight = getattr(layer, "weight", None)
+            if weight is None or weight.dtype not in (torch.float16, torch.bfloat16):
+                continue
+
+            scale = weight.abs().amax().float() / torch.finfo(torch.float8_e4m3fn).max
+            quantized = (weight.float() / scale).to(torch.float8_e4m3fn)
+            layer.weight = nn.Parameter(quantized.t(), requires_grad=False)
+            layer.weight_scale = nn.Parameter(
+                scale.expand(weight.shape[0]).contiguous(), requires_grad=False
+            )
+            layer.input_scale = None
+            layer.quant_method = ModelOptFp8LinearMethod(fp8_config)
+            # The model loader calls quant-method postprocessing after load_weights;
+            # this tensor is already in the runtime [K,N] layout.
+            layer._online_fp8_ready = True
+            converted.append(name)
+
+        expected = 2 if scope == "mlp" else 4
+        if len(converted) != expected:
+            raise RuntimeError(
+                f"expected {expected} draft FP8 projections for scope={scope}, "
+                f"converted {len(converted)}: {converted}"
+            )
+        logger.info("Online-quantized MTP draft FP8 scope=%s: %s", scope, converted)
 
 
 EntryClass = [Qwen3_5ForCausalLMMTP]

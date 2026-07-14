@@ -748,6 +748,9 @@ class Envs:
     # W4A16 NVFP4 checkpoint tensors and run it with Marlin. The raw sidecar is
     # retained only during model initialization and released after slicing.
     SGLANG_ENABLE_EAGLE_MARLIN_HOT_LM_HEAD = EnvBool(False)
+    # Online-quantize the dense MTP draft layer after loading. Supported values:
+    # none, mlp (gate_up/down), body (MLP plus qkv/o projections).
+    SGLANG_EAGLE_DRAFT_FP8_SCOPE = EnvStr("none")
     # Use the split-KV (flash-decode) kernel for EAGLE target-verify on the
     # Triton backend (ROCm). Only active at speculative topk == 1; falls back to
     # extend_attention_fwd for unsupported cases or when set false (e.g. for
