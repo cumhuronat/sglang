@@ -148,12 +148,8 @@ class CompressedTensorsConfig(QuantizationConfig):
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
         self.target_scheme_map = hf_to_sglang_mapper.apply_dict(self.target_scheme_map)
         self.ignore = hf_to_sglang_mapper.apply_list(self.ignore)
-        self.sparsity_scheme_map = hf_to_sglang_mapper.apply_dict(
-            self.sparsity_scheme_map
-        )
-        self.sparsity_ignore_list = hf_to_sglang_mapper.apply_list(
-            self.sparsity_ignore_list
-        )
+        self.sparsity_scheme_map = hf_to_sglang_mapper.apply_dict(self.sparsity_scheme_map)
+        self.sparsity_ignore_list = hf_to_sglang_mapper.apply_list(self.sparsity_ignore_list)
         if self.kv_cache_scheme is not None:
             self.kv_cache_scheme = hf_to_sglang_mapper.apply_dict(self.kv_cache_scheme)
 
@@ -180,9 +176,7 @@ class CompressedTensorsConfig(QuantizationConfig):
             layer.scheme = self.get_moe_scheme(layer=layer, layer_name=prefix)
             if layer.scheme is None:  # ignored layer
                 use_triton_kernels = get_moe_runner_backend().is_triton_kernels()
-                use_flashinfer_trtllm_moe = (
-                    get_moe_runner_backend().is_flashinfer_trtllm()
-                )
+                use_flashinfer_trtllm_moe = get_moe_runner_backend().is_flashinfer_trtllm()
                 use_deep_gemm = get_moe_runner_backend().is_deep_gemm()
                 return UnquantizedFusedMoEMethod(
                     use_triton_kernels, use_flashinfer_trtllm_moe, use_deep_gemm
@@ -197,10 +191,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         targeting 'Linear' needs to also match
         FusedMoE modules.
         """
-        if (
-            "Linear" not in self.target_scheme_map
-            or "FusedMoE" in self.target_scheme_map
-        ):
+        if "Linear" not in self.target_scheme_map or "FusedMoE" in self.target_scheme_map:
             return
         self.target_scheme_map["FusedMoE"] = self.target_scheme_map["Linear"]
         self.target_scheme_map["DeepEPMoE"] = self.target_scheme_map["Linear"]
@@ -219,9 +210,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         ignore: List[str] = cast(List[str], config.get("ignore", []))
         quant_format = cast(str, config.get("format"))
         target_scheme_map = cls._quantization_scheme_map_from_config(config=config)
-        sparsity_scheme_map, sparsity_ignore_list = cls._parse_sparsity_config(
-            config=config
-        )
+        sparsity_scheme_map, sparsity_ignore_list = cls._parse_sparsity_config(config=config)
         packed_modules_mapping = config.get("packed_modules_mapping", {})
 
         # Parse linear_fp8_config if present (for mixed quantization scenarios)
@@ -296,25 +285,24 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         config_groups = config.get("config_groups", dict())
         for _, quant_config in config_groups.items():
+            group_format = quant_config.get("format", quant_format)
             targets = quant_config.get("targets")
             for target in targets:
                 target_scheme_map[target] = {}
+                target_scheme_map[target]["format"] = group_format
                 target_scheme_map[target]["weights"] = QuantizationArgs.model_validate(
                     quant_config.get("weights")
                 )
 
                 target_scheme_map[target]["input_activations"] = None
-                if is_activation_quantization_format(quant_format):
+                if is_activation_quantization_format(group_format):
                     input_activations = quant_config.get("input_activations")
                     # The only case where we have activation quant supported
                     # but no input_activations provided in the config
                     # should be w8a16fp8 w8a16fp8 can also run for cases where
                     # there is an input_quant but it is ignored
                     if not input_activations:
-                        assert (
-                            target_scheme_map[target]["weights"].type
-                            == QuantizationType.FLOAT
-                        )
+                        assert target_scheme_map[target]["weights"].type == QuantizationType.FLOAT
                     else:
                         target_scheme_map[target]["input_activations"] = (
                             QuantizationArgs.model_validate(  # noqa: E501
@@ -343,18 +331,14 @@ class CompressedTensorsConfig(QuantizationConfig):
         else:
             return False
 
-    def _is_dynamic_token_w4a8(
-        self, weight_quant: BaseModel, input_quant: BaseModel
-    ) -> bool:
+    def _is_dynamic_token_w4a8(self, weight_quant: BaseModel, input_quant: BaseModel) -> bool:
         is_weight_4_bits = weight_quant.num_bits == 4
         is_activation_8_bits = input_quant.num_bits == 8
         weight_strategy = (
             weight_quant.strategy == QuantizationStrategy.GROUP.value
             or weight_quant.strategy == QuantizationStrategy.CHANNEL.value
         )
-        is_token = (
-            weight_strategy and input_quant.strategy == QuantizationStrategy.TOKEN.value
-        )
+        is_token = weight_strategy and input_quant.strategy == QuantizationStrategy.TOKEN.value
         is_dynamic = not weight_quant.dynamic and input_quant.dynamic
 
         return (
@@ -365,44 +349,33 @@ class CompressedTensorsConfig(QuantizationConfig):
             and is_dynamic
         )
 
-    def _is_static_tensor_w8a8(
-        self, weight_quant: BaseModel, input_quant: BaseModel
-    ) -> bool:
+    def _is_static_tensor_w8a8(self, weight_quant: BaseModel, input_quant: BaseModel) -> bool:
         is_8_bits = weight_quant.num_bits == input_quant.num_bits == 8
         weight_strategy = (
             weight_quant.strategy == QuantizationStrategy.TENSOR.value
             or weight_quant.strategy == QuantizationStrategy.CHANNEL.value
         )
-        is_tensor = (
-            weight_strategy
-            and input_quant.strategy == QuantizationStrategy.TENSOR.value
-        )
+        is_tensor = weight_strategy and input_quant.strategy == QuantizationStrategy.TENSOR.value
         is_static = not weight_quant.dynamic and not input_quant.dynamic
 
         # Both symmetric and asymmetric input quantization supported.
         # Only symmetric weight quantization supported.
         return is_8_bits and is_tensor and weight_quant.symmetric and is_static
 
-    def _is_dynamic_token_w8a8(
-        self, weight_quant: BaseModel, input_quant: BaseModel
-    ) -> bool:
+    def _is_dynamic_token_w8a8(self, weight_quant: BaseModel, input_quant: BaseModel) -> bool:
         is_8_bits = weight_quant.num_bits == input_quant.num_bits == 8
         weight_strategy = (
             weight_quant.strategy == QuantizationStrategy.TENSOR.value
             or weight_quant.strategy == QuantizationStrategy.CHANNEL.value
         )
-        is_token = (
-            weight_strategy and input_quant.strategy == QuantizationStrategy.TOKEN.value
-        )
+        is_token = weight_strategy and input_quant.strategy == QuantizationStrategy.TOKEN.value
         is_dynamic = not weight_quant.dynamic and input_quant.dynamic
 
         # Both symmetric and asymmetric input quantization supported.
         # Only symmetric weight quantization supported.
         return is_8_bits and is_token and weight_quant.symmetric and is_dynamic
 
-    def _is_fp8_w8a8(
-        self, weight_quant: QuantizationArgs, input_quant: QuantizationArgs
-    ) -> bool:
+    def _is_fp8_w8a8(self, weight_quant: QuantizationArgs, input_quant: QuantizationArgs) -> bool:
         # Confirm weights and activations quantized.
         if weight_quant is None or input_quant is None:
             return False
@@ -462,9 +435,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         # All conditions satisfied.
         return True
 
-    def _is_fp4a4_nvfp4(
-        self, weight_quant: QuantizationArgs, input_quant: QuantizationArgs
-    ):
+    def _is_fp4a4_nvfp4(self, weight_quant: QuantizationArgs, input_quant: QuantizationArgs):
         if weight_quant is None or input_quant is None:
             return False
 
@@ -474,9 +445,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         )
         is_symmetric = weight_quant.symmetric and input_quant.symmetric
 
-        is_group_size_16 = (
-            weight_quant.group_size == 16 and input_quant.group_size == 16
-        )
+        is_group_size_16 = weight_quant.group_size == 16 and input_quant.group_size == 16
         is_float_type = (
             weight_quant.type == QuantizationType.FLOAT
             and input_quant.type == QuantizationType.FLOAT
@@ -491,9 +460,7 @@ class CompressedTensorsConfig(QuantizationConfig):
             and is_symmetric
         )
 
-    def _is_wNa16_group_channel(
-        self, weight_quant: BaseModel, input_quant: BaseModel
-    ) -> bool:
+    def _is_wNa16_group_channel(self, weight_quant: BaseModel, input_quant: BaseModel) -> bool:
         input_quant_none = input_quant is None
         is_channel_group = (
             weight_quant.strategy == QuantizationStrategy.CHANNEL.value
@@ -519,9 +486,7 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         return is_mxint4 and input_quant_none and is_symmetric and is_static
 
-    def _is_dynamic_token_w4(
-        self, weight_quant: BaseModel, input_quant: BaseModel
-    ) -> bool:
+    def _is_dynamic_token_w4(self, weight_quant: BaseModel, input_quant: BaseModel) -> bool:
         is_w4 = weight_quant.num_bits == 4
         weight_strategy = (
             weight_quant.strategy == QuantizationStrategy.TENSOR.value
@@ -529,10 +494,7 @@ class CompressedTensorsConfig(QuantizationConfig):
             or weight_quant.strategy == QuantizationStrategy.GROUP.value
         )
         if input_quant is not None:
-            is_token = (
-                weight_strategy
-                and input_quant.strategy == QuantizationStrategy.TOKEN.value
-            )
+            is_token = weight_strategy and input_quant.strategy == QuantizationStrategy.TOKEN.value
             is_dynamic = not weight_quant.dynamic and input_quant.dynamic
         else:
             is_token = weight_strategy
@@ -543,13 +505,17 @@ class CompressedTensorsConfig(QuantizationConfig):
         return is_w4 and weight_quant.symmetric and is_token and is_dynamic
 
     def _get_scheme_from_parts(
-        self, weight_quant: BaseModel, input_quant: BaseModel
+        self,
+        weight_quant: BaseModel,
+        input_quant: BaseModel,
+        quant_format: Optional[str] = None,
     ) -> CompressedTensorsLinearScheme:
+        quant_format = quant_format or self.quant_format
 
         # Detect If Mixed Precision
         if self._is_wNa16_group_channel(weight_quant, input_quant):
             if (
-                self.quant_format == CompressionFormat.pack_quantized.value
+                quant_format == CompressionFormat.pack_quantized.value
                 and weight_quant.num_bits in WNA16_SUPPORTED_BITS
             ):
                 return CompressedTensorsWNA16(
@@ -564,7 +530,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                     "Other method (CompressedTensorsW4A16Sparse24) is not supported now"
                 )
 
-        if is_activation_quantization_format(self.quant_format):
+        if is_activation_quantization_format(quant_format):
             if self._is_fp4a4_nvfp4(weight_quant, input_quant):
                 is_fp4a4_nvfp4_supported = self._check_scheme_supported(
                     CompressedTensorsW4A4Fp4.get_min_capability(), error=False
@@ -583,9 +549,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                 if is_fp8_w8a8_supported:
                     return CompressedTensorsW8A8Fp8(
                         weight_quant=weight_quant,
-                        is_static_input_scheme=(
-                            input_quant and not input_quant.dynamic
-                        ),
+                        is_static_input_scheme=(input_quant and not input_quant.dynamic),
                     )
                 else:
                     # note: input_quant will be present for converted models;
@@ -653,8 +617,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         # make sure quantization config for Linear can target it
         self._add_fused_moe_to_target_scheme_map()
         unfused_names = [
-            layer_name + proj_name
-            for proj_name in [".0.gate_proj", ".0.up_proj", ".0.down_proj"]
+            layer_name + proj_name for proj_name in [".0.gate_proj", ".0.up_proj", ".0.down_proj"]
         ]
         # TODO: refactor this to use expert_mapping and check all layer numbers
         all_scheme_dicts = [self.get_scheme_dict(layer, name) for name in unfused_names]
@@ -663,8 +626,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         # multiple schemes found
         if not all(d == scheme_dict for d in all_scheme_dicts):
             raise ValueError(
-                "All MoE projections need to have same "
-                "quantization scheme but found multiple"
+                "All MoE projections need to have same quantization scheme but found multiple"
             )
 
         if scheme_dict is None:  # ignored layer
@@ -685,26 +647,18 @@ class CompressedTensorsConfig(QuantizationConfig):
                     return CompressedTensorsMxInt4MoE(self, weight_quant=weight_quant)
                 elif _is_hip:
                     logger.info_once("Using CompressedTensorsWNA16TritonMoE (ROCm)")
-                    return CompressedTensorsWNA16TritonMoE(
-                        self, weight_quant=weight_quant
-                    )
+                    return CompressedTensorsWNA16TritonMoE(self, weight_quant=weight_quant)
                 else:
                     moe_backend = get_moe_runner_backend()
                     if moe_backend.is_triton():
                         logger.info_once(
-                            "Using CompressedTensorsWNA16TritonMoE "
-                            "(moe_runner_backend=triton)"
+                            "Using CompressedTensorsWNA16TritonMoE (moe_runner_backend=triton)"
                         )
-                        return CompressedTensorsWNA16TritonMoE(
-                            self, weight_quant=weight_quant
-                        )
+                        return CompressedTensorsWNA16TritonMoE(self, weight_quant=weight_quant)
                     logger.info_once("Using CompressedTensorsWNA16MarlinMoEMethod")
                     return CompressedTensorsWNA16MoE(self, weight_quant=weight_quant)
             else:
-                if (
-                    self._is_dynamic_token_w4(weight_quant, input_quant)
-                    and input_quant is None
-                ):
+                if self._is_dynamic_token_w4(weight_quant, input_quant) and input_quant is None:
                     logger.info_once("Using NPUCompressedTensorsW4A16Int4DynamicMoE")
                     return NPUCompressedTensorsW4A16Int4DynamicMoE(self)
         elif self._is_fp4a4_nvfp4(weight_quant, input_quant):
@@ -730,9 +684,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                     f"The W4A8Int8 Fused MoE scheme is implemented only for NPU for now."
                 )
         else:
-            raise RuntimeError(
-                f"Unsupported FusedMoe scheme: {weight_quant}, {input_quant}"
-            )
+            raise RuntimeError(f"Unsupported FusedMoe scheme: {weight_quant}, {input_quant}")
 
     def get_linear_scheme(
         self, layer: torch.nn.Module, layer_name: Optional[str] = None
@@ -766,9 +718,7 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         # Find the sparsity scheme of the layer
         # assume that fused layers inerhit first component's sparsity scheme
-        sparsity_targets = self.sparsity_scheme_map.keys() - set(
-            self.sparsity_ignore_list
-        )
+        sparsity_targets = self.sparsity_scheme_map.keys() - set(self.sparsity_ignore_list)
         sparsity_scheme: Optional[SparsityCompressionConfig] = None
         with suppress(ValueError):
             matched_target = find_matched_target(
@@ -798,6 +748,7 @@ class CompressedTensorsConfig(QuantizationConfig):
             scheme = self._get_scheme_from_parts(  # type: ignore
                 weight_quant=weight_quant,
                 input_quant=input_quant,
+                quant_format=scheme_dict.get("format"),
             )
 
         # Raise error if device does not support the scheme
@@ -923,7 +874,6 @@ class CompressedTensorsConfig(QuantizationConfig):
 
 
 class CompressedTensorsLinearMethod(LinearMethodBase):
-
     def __init__(self, quantization_config: CompressedTensorsConfig):
         self.quantization_config = quantization_config
         self.quant_config = quantization_config
@@ -977,7 +927,6 @@ class CompressedTensorsLinearMethod(LinearMethodBase):
 
 
 class CompressedTensorsFusedMoEMethod(FusedMoEMethodBase):
-
     def __init__(self, quantization_config: CompressedTensorsConfig):
         self.quantization_config = quantization_config
         self.quant_config = quantization_config
@@ -1008,9 +957,7 @@ class CompressedTensorsFusedMoEMethod(FusedMoEMethodBase):
             **extra_weight_attrs,
         )
 
-    def create_moe_runner(
-        self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
-    ):
+    def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig):
         return layer.scheme.create_moe_runner(layer, moe_runner_config)
 
     def get_triton_quant_info(self, layer: torch.nn.Module):
