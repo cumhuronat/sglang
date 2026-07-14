@@ -434,11 +434,19 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             suffixes += self._DRAFT_FP8_ATTN_SUFFIXES
         fp8_config = ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
         converted = []
+        prequantized = []
         for name, layer in self.model.named_modules():
             if not name.endswith(suffixes) or not hasattr(layer, "quant_method"):
                 continue
             weight = getattr(layer, "weight", None)
-            if weight is None or weight.dtype not in (torch.float16, torch.bfloat16):
+            if weight is None:
+                continue
+            if weight.dtype == torch.float8_e4m3fn:
+                # Serialized FP8 checkpoints already use the requested format.
+                # Leave their quant method and post-load processing untouched.
+                prequantized.append(name)
+                continue
+            if weight.dtype not in (torch.float16, torch.bfloat16):
                 continue
 
             scale = weight.abs().amax().float() / torch.finfo(torch.float8_e4m3fn).max
@@ -455,12 +463,19 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             converted.append(name)
 
         expected = 2 if scope == "mlp" else 4
-        if len(converted) != expected:
+        ready = converted + prequantized
+        if len(ready) != expected:
             raise RuntimeError(
                 f"expected {expected} draft FP8 projections for scope={scope}, "
-                f"converted {len(converted)}: {converted}"
+                f"found {len(ready)} (converted={converted}, "
+                f"prequantized={prequantized})"
             )
-        logger.info("Online-quantized MTP draft FP8 scope=%s: %s", scope, converted)
+        logger.info(
+            "MTP draft FP8 scope=%s: converted=%s, prequantized=%s",
+            scope,
+            converted,
+            prequantized,
+        )
 
 
 EntryClass = [Qwen3_5ForCausalLMMTP]
