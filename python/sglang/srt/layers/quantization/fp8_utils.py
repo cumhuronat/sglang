@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
+from sglang.jit_kernel.fp8_scaled_mm_small_m import fp8_scaled_mm_small_m
+from sglang.srt.environ import envs
 from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_group_quant_fp8,
     sglang_per_token_group_quant_fp8_row_padded,
@@ -183,6 +185,10 @@ use_triton_w8a8_fp8_kernel = get_bool_env_var("USE_TRITON_W8A8_FP8_KERNEL")
 # (decode) GEMMs run mostly-padding CTAs, while the M-bucketed triton_scaled_mm
 # stays near roofline there. CUTLASS is faster again from M~128 up (prefill).
 TRITON_FP8_SMALL_M_THRESHOLD = 64
+# Below this M the fp8-mma JIT kernel (M-independent cost: M is zero-padded to
+# one 16-row A fragment) beats or matches triton on all serving shapes.
+FP8_SMALL_M_KERNEL_MAX_M = 16
+use_fp8_small_m_mma_kernel = envs.SGLANG_USE_FP8_SMALL_M_MMA.get()
 
 # Input scaling factors are no longer optional in _scaled_mm starting
 # from pytorch 2.5. Allocating a dummy tensor to pass as input_scale
@@ -1832,9 +1838,22 @@ def apply_fp8_linear(
         ):
             # Massage the input to be 2D
             qinput = qinput.view(-1, qinput.shape[-1])
-            output = triton_scaled_mm(
-                qinput, weight, x_scale, weight_scale, input.dtype, bias
-            )
+            if (
+                use_fp8_small_m_mma_kernel
+                and prefer_triton_small_m
+                and qinput.shape[0] <= FP8_SMALL_M_KERNEL_MAX_M
+                and bias is None
+                and input.dtype == torch.bfloat16
+            ):
+                # Decode-size GEMMs: the fp8-mma JIT kernel beats or matches
+                # triton_scaled_mm on every M<=16 serving shape on SM120.
+                output = fp8_scaled_mm_small_m(
+                    qinput, weight, x_scale, weight_scale
+                )
+            else:
+                output = triton_scaled_mm(
+                    qinput, weight, x_scale, weight_scale, input.dtype, bias
+                )
         else:
             output = fp8_scaled_mm(
                 qinput,

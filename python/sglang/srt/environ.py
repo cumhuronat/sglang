@@ -730,6 +730,11 @@ class Envs:
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
     # capacity).
     SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH = EnvBool(False)
+    # Route M<=16 fp8 GEMMs to the fp8-mma JIT kernel (fp8_scaled_mm_small_m)
+    # instead of triton_scaled_mm on SM120. Microbenches cold-L2 +5-8% over
+    # triton on Qwen3.6-27B serving shapes but measured NEUTRAL in-situ
+    # (in-graph kernel stream); off by default until it wins end-to-end.
+    SGLANG_USE_FP8_SMALL_M_MMA = EnvBool(False)
     # Requantize the FR-Spec hot-vocab draft lm_head to per-tensor fp8 with
     # dynamic activation quant (instead of keeping the bf16 dequant of the
     # marlin target head). Halves draft lm_head bytes per forward; draft-only
