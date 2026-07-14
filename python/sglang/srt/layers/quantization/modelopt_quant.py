@@ -58,6 +58,7 @@ from sglang.srt.layers.quantization.utils import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import alias_or_bind_derived_param, copy_or_rebind_param
+from sglang.srt.runtime_context import get_server_args
 from sglang.srt.utils.common import (
     get_device_capability,
     is_cuda,
@@ -1841,6 +1842,7 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         # gather and repack only its hot vocabulary during draft initialization.
         if (
             envs.SGLANG_ENABLE_EAGLE_MARLIN_HOT_LM_HEAD.get()
+            and get_server_args().speculative_token_map is not None
             and layer.output_size_per_partition >= 65536
         ):
             layer._eagle_raw_nvfp4_weight = layer.weight.detach().clone()

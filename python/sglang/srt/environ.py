@@ -747,7 +747,7 @@ class Envs:
     # Build the FR-Spec hot-vocab draft lm_head directly from the target's raw
     # W4A16 NVFP4 checkpoint tensors and run it with Marlin. The raw sidecar is
     # retained only during model initialization and released after slicing.
-    SGLANG_ENABLE_EAGLE_MARLIN_HOT_LM_HEAD = EnvBool(False)
+    SGLANG_ENABLE_EAGLE_MARLIN_HOT_LM_HEAD = EnvBool(True)
     # Online-quantize the dense MTP draft layer after loading. Supported values:
     # none, mlp (gate_up/down), body (MLP plus qkv/o projections).
     SGLANG_EAGLE_DRAFT_FP8_SCOPE = EnvStr("none")
