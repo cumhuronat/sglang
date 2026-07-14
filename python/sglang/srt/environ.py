@@ -785,6 +785,9 @@ class Envs:
     # Keep persistent Mamba/GDN state in its configured dtype while caching
     # target-verify intermediate states in bf16 to halve store traffic.
     SGLANG_GDN_INTERMEDIATE_STATE_BF16 = EnvBool(False)
+    # Override the value-axis tile used by the fused GDN recurrent kernel.
+    # Zero keeps the kernel's shape-based default; positive powers of two are forced.
+    SGLANG_GDN_VERIFY_BV = EnvInt(0)
 
     # Unified Radix Tree
     SGLANG_ENABLE_UNIFIED_RADIX_TREE = EnvBool(False)

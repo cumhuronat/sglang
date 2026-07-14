@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
+
 
 @triton.jit(do_not_specialize=["T"])
 def fused_sigmoid_gating_delta_rule_update_kernel(
@@ -284,7 +286,13 @@ def fused_sigmoid_gating_delta_rule_update(
     stride_a = a.stride()[-2]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
+    BK = triton.next_power_of_2(K)
+    bv_override = envs.SGLANG_GDN_VERIFY_BV.get()
+    if bv_override < 0 or (bv_override and bv_override & (bv_override - 1)):
+        raise ValueError("SGLANG_GDN_VERIFY_BV must be zero or a positive power of two")
+    BV = bv_override or min(triton.next_power_of_2(V), 32)
+    if BV > triton.next_power_of_2(V):
+        raise ValueError("SGLANG_GDN_VERIFY_BV cannot exceed the padded value dimension")
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
     num_stages = 3

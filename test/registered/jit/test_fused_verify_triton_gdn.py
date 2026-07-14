@@ -11,6 +11,7 @@ import sys
 import pytest
 import torch
 
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 try:
@@ -283,6 +284,46 @@ def test_mtp_bf16_intermediate_state_cache():
 
     torch.testing.assert_close(out_bf16, out_fp32, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(cache_bf16.float(), cache_fp32, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("bv", [8, 16, 32])
+def test_mtp_verify_bv_override(bv: int):
+    """Smaller value tiles preserve production-shape verify numerics."""
+    N, T, H, HV, K, V = 1, 16, 16, 48, 128, 128
+    tensors = _make_tensors(N, T, H, HV, K, V)
+    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = tensors
+    intermediate_indices = torch.arange(N, dtype=torch.int32, device="cuda")
+    parents = torch.tensor(
+        [[0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 5, 6, 7, 9, 8, 10]],
+        dtype=torch.int32,
+        device="cuda",
+    )
+
+    def run(tile: int):
+        cache = torch.empty((N, T, HV, K, V), dtype=torch.bfloat16, device="cuda")
+        with envs.SGLANG_GDN_VERIFY_BV.override(tile):
+            out = run_fused_mtp(
+                A_log,
+                dt_bias,
+                q,
+                k,
+                v,
+                a,
+                b,
+                state,
+                indices,
+                cu_seqlens,
+                intermediate_states_buffer=cache,
+                intermediate_state_indices=intermediate_indices,
+                retrieve_parent_token=parents,
+            )
+        return out, cache
+
+    out_ref, cache_ref = run(32)
+    out_test, cache_test = run(bv)
+    torch.testing.assert_close(out_test, out_ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(cache_test.float(), cache_ref.float(), rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":
