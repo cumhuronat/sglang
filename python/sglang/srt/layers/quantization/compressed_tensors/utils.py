@@ -87,7 +87,7 @@ def check_equal_or_regex_match(layer_name: str, targets: Iterable[str]) -> bool:
     if target starts with 're:' to any target in list.
     """
     for target in targets:
-        if _is_equal_or_regex_match(layer_name, target, check_contains=True):
+        if _is_equal_or_regex_match(layer_name, target):
             return True
     return False
 

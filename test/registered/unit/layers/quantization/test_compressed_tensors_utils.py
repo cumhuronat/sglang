@@ -33,6 +33,13 @@ def test_fused_linear_ignore_uses_fallback_mapping():
     assert should_ignore_layer(layer_name, ignore)
 
 
+def test_parent_module_ignore_does_not_suppress_child_linear():
+    assert not should_ignore_layer(
+        "model.language_model.layers.0.linear_attn.out_proj",
+        ["model.language_model.layers.0.linear_attn"],
+    )
+
+
 def test_mixed_precision_config_uses_per_group_format():
     quant_args = {
         "num_bits": 4,
