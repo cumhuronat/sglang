@@ -10,6 +10,14 @@ from compressed_tensors import CompressionFormat
 from torch.nn import Module
 
 
+# Common packed linears are declared by model implementations but are not always
+# repeated in Hugging Face compressed-tensors metadata.
+_FALLBACK_FUSED_SHARDS: Mapping[str, List[str]] = {
+    "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+    "gate_up_proj": ["gate_proj", "up_proj"],
+}
+
+
 def is_activation_quantization_format(format: str) -> bool:
     _ACTIVATION_QUANTIZATION_FORMATS = [
         CompressionFormat.naive_quantized.value,
@@ -36,21 +44,19 @@ def should_ignore_layer(
     # in the safetensors checkpoint. So, we convert the name
     # from the fused version to unfused + check to make sure that
     # each shard of the fused layer has the same scheme.
-    if proj_name in fused_mapping and layer_name not in ignore:
-        shard_proj_names = fused_mapping[proj_name]
+    effective_fused = fused_mapping if proj_name in fused_mapping else _FALLBACK_FUSED_SHARDS
+    if proj_name in effective_fused and layer_name not in ignore:
+        shard_proj_names = effective_fused[proj_name]
 
         # Convert fused_name --> [shard_names]
         shard_names = [
-            layer_name.replace(proj_name, shard_proj_name)
-            for shard_proj_name in shard_proj_names
+            layer_name.replace(proj_name, shard_proj_name) for shard_proj_name in shard_proj_names
         ]
 
         # Layer should be ignored if shards are ignored.
         should_ignore_layer = None
         for shard_name in shard_names:
-            should_ignore_shard = check_equal_or_regex_match(
-                layer_name=shard_name, targets=ignore
-            )
+            should_ignore_shard = check_equal_or_regex_match(layer_name=shard_name, targets=ignore)
 
             # If shard_idx=0, set layer ignore to match shard.
             if should_ignore_layer is None:
@@ -67,9 +73,7 @@ def should_ignore_layer(
     # Unfused layers like down_proj and o_proj will match
     # the safetensors checkpoint already.
     else:
-        should_ignore_layer = check_equal_or_regex_match(
-            layer_name=layer_name, targets=ignore
-        )
+        should_ignore_layer = check_equal_or_regex_match(layer_name=layer_name, targets=ignore)
 
     assert should_ignore_layer is not None
     return should_ignore_layer
@@ -120,16 +124,17 @@ def find_matched_target(
     if layer_name is None:
         layer_name = ""
 
+    proj_name = layer_name.split(".")[-1]
+    effective_fused = fused_mapping if proj_name in fused_mapping else _FALLBACK_FUSED_SHARDS
     matched_target = (
         _find_first_match(layer_name, targets)
         or _find_first_match(module.__class__.__name__, targets, True)
-        or _match_fused_layer(layer_name, targets, fused_mapping)
+        or _match_fused_layer(layer_name, targets, effective_fused)
     )
 
     if matched_target is None:
         raise ValueError(
-            f"Unable to find matching target for {layer_name} in the "
-            "compressed-tensors config."
+            f"Unable to find matching target for {layer_name} in the compressed-tensors config."
         )
 
     return matched_target
@@ -154,9 +159,7 @@ def _find_first_match(
     return None
 
 
-def _is_equal_or_regex_match(
-    value: str, target: str, check_contains: bool = False
-) -> bool:
+def _is_equal_or_regex_match(value: str, target: str, check_contains: bool = False) -> bool:
     """
     Checks whether a value is exactly equal or a regex match for target
     if target starts with 're:'. If check_contains is set to True,
@@ -203,9 +206,7 @@ def _match_fused_layer(
         return None
 
     # expand path of unfused components
-    unfused_paths = [
-        layer_name.replace(fused, unfused) for unfused in fused_mapping[fused]
-    ]
+    unfused_paths = [layer_name.replace(fused, unfused) for unfused in fused_mapping[fused]]
 
     # for each unfused component, find a match in targets
     unfused_matches: List[Optional[str]] = []
