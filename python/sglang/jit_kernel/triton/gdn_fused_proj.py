@@ -207,43 +207,81 @@ def fused_qkvzba_split_reshape_cat_contiguous_kernel(
     tl.store(blk_q_st_ptr, tl.load(blk_q_ptr))
     tl.store(blk_k_st_ptr, tl.load(blk_k_ptr))
 
-    # v/z for head group i_qk: copy one v-head per static_range step so the
-    # block width stays a power of two for any V_PER_GROUP (tl.arange rejects
-    # non-pow2 ranges, e.g. 3 * HEAD_V for the 48/16-head Qwen3.6 ratio).
-    for i in tl.static_range(V_PER_GROUP):
+    # tl.arange rejects non-power-of-2 ranges, so the whole v/z group can be
+    # copied as one wide block only when V_PER_GROUP * HEAD_V is a power of
+    # two (ratios 1/2/4 with pow2 head dims). Otherwise (e.g. ratio 3 —
+    # Qwen3.6's 48 v-heads / 16 k-heads) copy one v-head per static_range
+    # step. Both branches are compile-time pruned per shape.
+    V_GROUP_DIM: tl.constexpr = V_PER_GROUP * HEAD_V
+    V_GROUP_IS_POW2: tl.constexpr = (V_GROUP_DIM & (V_GROUP_DIM - 1)) == 0
+    if V_GROUP_IS_POW2:
         blk_v_ptr = (
             mixed_qkvz
             + i_bs * TOTAL_QKVZ
             + TOTAL_Q
             + TOTAL_K
-            + (i_qk * V_PER_GROUP + i) * HEAD_V
-            + tl.arange(0, HEAD_V)
+            + i_qk * V_GROUP_DIM
+            + tl.arange(0, V_GROUP_DIM)
         )
-        blk_v_st_ptr = (
-            mixed_qkv
-            + i_bs * QKV_DIM_T
-            + NUM_HEADS_QK * HEAD_QK * 2
-            + (i_qk * V_PER_GROUP + i) * HEAD_V
-            + tl.arange(0, HEAD_V)
-        )
-        tl.store(blk_v_st_ptr, tl.load(blk_v_ptr))
-
         blk_z_ptr = (
             mixed_qkvz
             + i_bs * TOTAL_QKVZ
             + TOTAL_Q
             + TOTAL_K
             + TOTAL_V
-            + (i_qk * V_PER_GROUP + i) * HEAD_V
-            + tl.arange(0, HEAD_V)
+            + i_qk * V_GROUP_DIM
+            + tl.arange(0, V_GROUP_DIM)
+        )
+        blk_v_st_ptr = (
+            mixed_qkv
+            + i_bs * QKV_DIM_T
+            + NUM_HEADS_QK * HEAD_QK * 2
+            + i_qk * V_GROUP_DIM
+            + tl.arange(0, V_GROUP_DIM)
         )
         blk_z_st_ptr = (
             z
             + i_bs * NUM_HEADS_V * HEAD_V
-            + (i_qk * V_PER_GROUP + i) * HEAD_V
-            + tl.arange(0, HEAD_V)
+            + i_qk * V_GROUP_DIM
+            + tl.arange(0, V_GROUP_DIM)
         )
+        tl.store(blk_v_st_ptr, tl.load(blk_v_ptr))
         tl.store(blk_z_st_ptr, tl.load(blk_z_ptr))
+    else:
+        for i in tl.static_range(V_PER_GROUP):
+            blk_v_ptr = (
+                mixed_qkvz
+                + i_bs * TOTAL_QKVZ
+                + TOTAL_Q
+                + TOTAL_K
+                + (i_qk * V_PER_GROUP + i) * HEAD_V
+                + tl.arange(0, HEAD_V)
+            )
+            blk_v_st_ptr = (
+                mixed_qkv
+                + i_bs * QKV_DIM_T
+                + NUM_HEADS_QK * HEAD_QK * 2
+                + (i_qk * V_PER_GROUP + i) * HEAD_V
+                + tl.arange(0, HEAD_V)
+            )
+            tl.store(blk_v_st_ptr, tl.load(blk_v_ptr))
+
+            blk_z_ptr = (
+                mixed_qkvz
+                + i_bs * TOTAL_QKVZ
+                + TOTAL_Q
+                + TOTAL_K
+                + TOTAL_V
+                + (i_qk * V_PER_GROUP + i) * HEAD_V
+                + tl.arange(0, HEAD_V)
+            )
+            blk_z_st_ptr = (
+                z
+                + i_bs * NUM_HEADS_V * HEAD_V
+                + (i_qk * V_PER_GROUP + i) * HEAD_V
+                + tl.arange(0, HEAD_V)
+            )
+            tl.store(blk_z_st_ptr, tl.load(blk_z_ptr))
 
     # ── b and a from contiguous [all_b | all_a] ──
     for i in tl.static_range(V_PER_GROUP):
